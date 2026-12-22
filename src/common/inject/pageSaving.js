@@ -646,6 +646,120 @@ let PageSaving = {
 	},
 
 	/**
+	 * Attaches the current PDF or webpage snapshot directly to the item currently selected
+	 * in the Zotero client
+	 */
+	async onAttachToCurrentItem([ title=document.title, options={} ] = []) {
+		const sessionID = Zotero.Utilities.randomString();
+		const headline = Zotero.getString('progressWindow_attachingTo', ZOTERO_CONFIG.CLIENT_NAME);
+		Zotero.Messaging.sendMessage("progressWindow.show", [sessionID, headline, true]);
+
+		let selectedItem;
+		try {
+			let pingResponse = await Zotero.Connector.callMethod("ping", {});
+			if (pingResponse?.selectedItem) {
+				selectedItem = pingResponse.selectedItem;
+			}
+			else if (pingResponse && ('selectedItem' in pingResponse
+					|| pingResponse.prefs?.supportsAttachToSelectedItem)) {
+				Zotero.Messaging.sendMessage("progressWindow.done", [false, 'noSelectedItem']);
+				return;
+			}
+			else {
+				Zotero.Messaging.sendMessage("progressWindow.done", [false, 'upgradeClient']);
+				return;
+			}
+		}
+		catch (e) {
+			if (e.status === 0) {
+				Zotero.Messaging.sendMessage("progressWindow.done", [false, 'clientRequired']);
+				return;
+			}
+			Zotero.logError(e);
+			Zotero.Messaging.sendMessage("progressWindow.done", [false, 'unexpectedError']);
+			return;
+		}
+
+		if (selectedItem.filesEditable === false) {
+			Zotero.Messaging.sendMessage("progressWindow.done", [false, 'filesNotEditable']);
+			return;
+		}
+
+		Zotero.Messaging.sendMessage("progressWindow.itemProgress", {
+			sessionID,
+			id: 1,
+			iconSrc: Zotero.ItemTypes.getImageSrc(selectedItem.itemType),
+			title: selectedItem.title,
+			progress: 100,
+			itemsLoaded: 1,
+			itemType: selectedItem.itemType
+		});
+
+		const isPDF = options.pdf || document.contentType === 'application/pdf';
+		let attachmentTitle = isPDF
+			? (title || new URL(document.location.href).pathname.split('/').pop())
+			: Zotero.getString('itemType_snapshot');
+		let progressItem = {
+			sessionID,
+			id: 2,
+			parentItem: 1,
+			iconSrc: Zotero.ItemTypes.getImageSrc(isPDF ? 'attachment-pdf' : 'attachment-snapshot'),
+			title: attachmentTitle,
+			progress: 0,
+			itemType: Zotero.getString(isPDF ? 'itemType_pdf' : 'itemType_snapshot')
+		};
+		Zotero.Messaging.sendMessage("progressWindow.itemProgress", progressItem);
+
+		try {
+			if (isPDF) {
+				let attachment = {
+					url: document.location.toString(),
+					mimeType: document.contentType || 'application/pdf',
+					title: attachmentTitle,
+					referrer: document.referrer,
+					targetItemID: selectedItem.id
+				};
+				await Zotero.ItemSaver.fetchAttachmentSafari(attachment);
+				await Zotero.ItemSaver.saveAttachmentToZotero(attachment, null);
+			}
+			else {
+				const snapshotContent = await Zotero.SingleFile.retrievePageData();
+				await Zotero.Connector.saveSingleFile(
+					{
+						method: "saveSingleFile",
+						headers: { "Content-Type": "application/json" }
+					},
+					{
+						targetItemID: selectedItem.id,
+						url: document.location.toString(),
+						title: title || document.location.toString(),
+						snapshotContent
+					}
+				);
+			}
+			Zotero.Messaging.sendMessage("progressWindow.itemProgress", { ...progressItem, progress: 100 });
+			Zotero.Messaging.sendMessage("progressWindow.done", [true]);
+		}
+		catch (e) {
+			Zotero.Messaging.sendMessage("progressWindow.itemProgress", { ...progressItem, progress: false });
+			let errorCode = 'unexpectedError';
+			if (e.status === 0) {
+				errorCode = 'clientRequired';
+			}
+			else if (e.value?.error === 'INVALID_ITEM' || e.value?.error === 'NO_VALID_ITEM_SELECTED') {
+				errorCode = 'noSelectedItem';
+			}
+			else if (e.value?.error === 'LIBRARY_FILES_NOT_EDITABLE') {
+				errorCode = 'filesNotEditable';
+			}
+			else {
+				Zotero.logError(e);
+			}
+			Zotero.Messaging.sendMessage("progressWindow.done", [false, errorCode]);
+		}
+	},
+
+	/**
 	 * Updates the session with the given data.
 	 * @param {Object} data - The data to update the session with.
 	 * @param {String} data.targetId - The target ID

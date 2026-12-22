@@ -184,6 +184,92 @@ Zotero.Utilities.saveWithExtensionPopup = async function (tab, url, session) {
 };
 
 /**
+ * Attaches a PDF in an uninjectable tab (or embedded Firefox PDF frame) directly to the item
+ * currently selected in Zotero, updating `session` for the extension button popup.
+ *
+ * @param {Tab} tab
+ * @param {String} url - Page or frame URL to attach
+ * @param {Object} session - Progress window popup attach session
+ */
+async function attachPDFWithExtensionPopup(tab, url, session) {
+	let tabInfo = Zotero.Connector_Browser.getTabInfo(tab.id);
+	let title = tab.title || new URL(url).pathname.split('/').pop();
+	let progressItem;
+
+	try {
+		let pingResponse = await Zotero.Connector.ping();
+		let selectedItem;
+		if (pingResponse?.selectedItem) {
+			selectedItem = pingResponse.selectedItem;
+		}
+		else if (pingResponse && ('selectedItem' in pingResponse
+				|| pingResponse.prefs?.supportsAttachToSelectedItem)) {
+			session.error = 'noSelectedItem';
+			return;
+		}
+		else {
+			session.error = 'upgradeClient';
+			return;
+		}
+
+		if (selectedItem.filesEditable === false) {
+			session.error = 'filesNotEditable';
+			return;
+		}
+
+		progressItem = {
+			id: 2,
+			parentItem: 1,
+			iconSrc: Zotero.ItemTypes.getImageSrc('attachment-pdf', false),
+			title,
+			progress: 0,
+			itemType: Zotero.getString('itemType_pdf')
+		};
+		session.items = [
+			{
+				id: 1,
+				iconSrc: Zotero.ItemTypes.getImageSrc(selectedItem.itemType, false),
+				title: selectedItem.title,
+				progress: 100,
+				itemType: selectedItem.itemType
+			},
+			progressItem
+		];
+		session.readyResolve();
+
+		await Zotero.ItemSaver.saveAttachmentToZotero({
+			url,
+			mimeType: tabInfo.contentType || 'application/pdf',
+			title,
+			targetItemID: selectedItem.id
+		}, null, tab);
+		progressItem.progress = 100;
+	}
+	catch (e) {
+		if (progressItem) {
+			progressItem.progress = false;
+		}
+		if (e.status === 0) {
+			session.error = 'clientRequired';
+		}
+		else if (e.value?.error === 'INVALID_ITEM' || e.value?.error === 'NO_VALID_ITEM_SELECTED') {
+			session.error = 'noSelectedItem';
+		}
+		else if (e.value?.error === 'LIBRARY_FILES_NOT_EDITABLE') {
+			session.error = 'filesNotEditable';
+		}
+		else {
+			Zotero.logError(e);
+			session.error = 'unexpectedError';
+		}
+	}
+	finally {
+		session.done = true;
+		session.readyResolve();
+	}
+}
+
+/**
  * On pages where we cannot inject scripts (Firefox PDFs, Firefox embedded PDF frames, and
  * CSP-sandboxed pages), we cannot show the in-page progress window. Instead, the progress window
  * is shown in the extension button popup, which is set for such tabs in
@@ -191,8 +277,10 @@ Zotero.Utilities.saveWithExtensionPopup = async function (tab, url, session) {
  * uses these methods to save the page and update the save session.
  */
 Zotero.ProgressWindowPopup = new function () {
-	// tabId -> session
+	// tabId -> standalone save session
 	const sessions = new Map();
+	// tabId -> transient attach-to-current-item session
+	const attachSessions = new Map();
 	
 	this.isEnabledForTab = function (tab) {
 		if (typeof browser.action?.setPopup != 'function') return false;
@@ -206,11 +294,14 @@ Zotero.ProgressWindowPopup = new function () {
 	};
 	
 	function serialize(session) {
-		let { sessionID, isPDF, items, done, error, savedToServer, target } = session;
+		let { sessionID, isPDF, attachToCurrentItem, items, done, error, savedToServer, target } = session;
 		// Include changes that are still being sent, so that they're not lost if the popup is
 		// reopened before that
 		let userUpdate = session.nextUpdate || session.currentUpdate || session.userUpdate;
-		return { sessionID, isPDF, items, done, error, savedToServer, target, userUpdate };
+		return {
+			sessionID, isPDF, attachToCurrentItem: !!attachToCurrentItem,
+			items, done, error, savedToServer, target, userUpdate
+		};
 	}
 	
 	/**
@@ -277,10 +368,72 @@ Zotero.ProgressWindowPopup = new function () {
 	};
 	
 	/**
+	 * Starts a transient attach-to-current-item session for the tab (synchronously registering it
+	 * before browser.action.openPopup() is called)
+	 */
+	this.startAttach = function (tab) {
+		let tabInfo = Zotero.Connector_Browser.getTabInfo(tab.id);
+		let readyResolve;
+		let readyPromise = new Promise(resolve => { readyResolve = resolve; });
+		let session = {
+			sessionID: Zotero.Utilities.randomString(),
+			isPDF: true,
+			attachToCurrentItem: true,
+			consumed: false,
+			items: [],
+			done: false,
+			error: null,
+			savedToServer: false,
+			target: null,
+			userUpdate: null,
+			currentUpdate: null,
+			nextUpdate: null,
+			updatePromise: null,
+			readyPromise,
+			readyResolve
+		};
+		attachSessions.set(tab.id, session);
+		session.promise = (async () => {
+			try {
+				let url = tab.url;
+				if (tabInfo.frameId) {
+					({ url } = await browser.webNavigation.getFrame({ tabId: tab.id, frameId: tabInfo.frameId }));
+				}
+				await attachPDFWithExtensionPopup(tab, url, session);
+			}
+			catch (e) {
+				Zotero.logError(e);
+				session.error = 'unexpectedError';
+				session.done = true;
+				session.readyResolve();
+			}
+		})();
+		return session;
+	};
+
+	/**
+	 * Attaches the PDF in the tab to the currently selected item in Zotero
+	 */
+	this.attach = async function (tabId) {
+		let tab = await browser.tabs.get(tabId);
+		let session = this.startAttach(tab);
+		await session.promise;
+	};
+
+	/**
 	 * Returns the save session for the tab, starting a save if the page hasn't been saved yet
 	 * (or the last save failed)
 	 */
 	this.getSession = async function (tabId) {
+		let attachSession = attachSessions.get(tabId);
+		if (attachSession && !attachSession.consumed) {
+			attachSession.consumed = true;
+			await attachSession.readyPromise;
+			if (attachSession.done && attachSessions.get(tabId) === attachSession) {
+				attachSessions.delete(tabId);
+			}
+			return serialize(attachSession);
+		}
 		let tab = await browser.tabs.get(tabId);
 		let tabInfo = Zotero.Connector_Browser.getTabInfo(tabId);
 		let session = sessions.get(tabId);
@@ -316,7 +469,15 @@ Zotero.ProgressWindowPopup = new function () {
 	/**
 	 * Resolves with the session once the save is complete
 	 */
-	this.waitForSave = async function (tabId) {
+	this.waitForSave = async function (tabId, sessionID) {
+		let attachSession = attachSessions.get(tabId);
+		if (attachSession && (!sessionID || attachSession.sessionID == sessionID)) {
+			await attachSession.promise;
+			if (attachSessions.get(tabId) === attachSession) {
+				attachSessions.delete(tabId);
+			}
+			return serialize(attachSession);
+		}
 		let session = sessions.get(tabId);
 		if (!session) throw new Error(`No progress window popup session for tab ${tabId}`);
 		await session.promise;
@@ -379,5 +540,6 @@ Zotero.ProgressWindowPopup = new function () {
 	// Called when the tab navigates or is closed
 	this.clearSession = function (tabId) {
 		sessions.delete(tabId);
+		attachSessions.delete(tabId);
 	};
 };

@@ -806,24 +806,19 @@ Zotero.Connector_Browser = new function() {
 			return;
 		}
 		
-		// Show the save menu if we have more than one save option to show, which is true in all cases
-		// other than for PDFs with no translator
-		var showSaveMenu = (translators && translators.length) || !isPDF;
+		// Show the save menu (always has at least 2 options now that PDFs also have Attach to Current Item)
 		let unproxiedURL = Zotero.Proxies.proxyToProper(url, true);
 		var showProxyMenu = !isPDF
 			&& Zotero.Proxies.proxies.length > 0
 			// Don't show proxy menu if already proxied
 			&& !unproxiedURL;
 		
-		var saveMenuID;
-		if (showSaveMenu) {
-			saveMenuID = "zotero-context-menu-save-menu";
-			browser.contextMenus.create({
-				id: saveMenuID,
-				title: `${Zotero.getString('general_saveTo', ZOTERO_CONFIG.CLIENT_NAME)}`,
-				contexts: [...buttonContext, 'page', 'selection']
-			});
-		}
+		var saveMenuID = "zotero-context-menu-save-menu";
+		browser.contextMenus.create({
+			id: saveMenuID,
+			title: `${Zotero.getString('general_saveTo', ZOTERO_CONFIG.CLIENT_NAME)}`,
+			contexts: isPDF ? ['all'] : [...buttonContext, 'page', 'selection']
+		});
 		
 		if (translators && translators.length) {
 			_showTranslatorIcon(tab, translators[0]);
@@ -838,7 +833,7 @@ Zotero.Connector_Browser = new function() {
 		if (isPDF) {
 			_showPDFContextMenuItem(saveMenuID);
 		} else {
-			_showWebpageContextMenuItem(saveMenuID);
+			_showWebpageContextMenuItem(saveMenuID, tabInfo);
 		}
 		
 		// If unproxied, show "Reload via Proxy" options
@@ -873,8 +868,15 @@ Zotero.Connector_Browser = new function() {
 		"zotero-context-menu-webpage-withoutSnapshot-save": function (info, tab) {
 			Zotero.Connector_Browser.saveAsWebpage(tab, 0);
 		},
+		"zotero-context-menu-webpage-attach-snapshot": function (info, tab) {
+			Zotero.Connector_Browser.attachToCurrentItem(tab, 0);
+		},
 		"zotero-context-menu-pdf-save": function (info, tab) {
 			Zotero.Connector_Browser.saveAsWebpage(tab);
+		},
+		"zotero-context-menu-pdf-attach": function (info, tab) {
+			let tabInfo = Zotero.Connector_Browser.getTabInfo(tab.id);
+			Zotero.Connector_Browser.attachToCurrentItem(tab, tabInfo.frameId, { pdf: true });
 		},
 		"zotero-context-menu-preferences": function () {
 			browser.tabs.create({url: browser.runtime.getURL('preferences/preferences.html')});
@@ -898,6 +900,15 @@ Zotero.Connector_Browser = new function() {
 	
 	async function _handleContextMenuClick(info, tab) {
 		const id = info.menuItemId;
+		// Call openPopup() before any await so Firefox preserves the user gesture
+		if (id === 'zotero-context-menu-pdf-attach'
+				&& tab?.id >= 0
+				&& Zotero.ProgressWindowPopup?.isEnabledForTab(tab)
+				&& typeof browser.action?.openPopup == 'function') {
+			Zotero.ProgressWindowPopup.startAttach(tab);
+			browser.action.openPopup();
+			return;
+		}
 		if (id.startsWith("zotero-context-menu-copy-unproxied")) {
 			// Request permissions before other async actions otherwise
 			// it's not treated like we do it within a gesture
@@ -1052,7 +1063,7 @@ Zotero.Connector_Browser = new function() {
 		});
 	}
 
-	function _showWebpageContextMenuItem(parentID) {
+	function _showWebpageContextMenuItem(parentID, tabInfo) {
 		var fns = [];
 		fns.push(() => browser.contextMenus.create({
 			id: "zotero-context-menu-webpage-withSnapshot-save",
@@ -1073,12 +1084,27 @@ Zotero.Connector_Browser = new function() {
 			fns = [fns[1], fns[0]];
 		}
 		fns.forEach((fn) => fn());
+		// SingleFile cannot be injected into CSP-sandboxed pages
+		if (!tabInfo?.uninjectable) {
+			browser.contextMenus.create({
+				id: "zotero-context-menu-webpage-attach-snapshot",
+				title: Zotero.getString('contextMenu_attachSnapshotToCurrentItem'),
+				parentId: parentID,
+				contexts: ['page', ...buttonContext]
+			});
+		}
 	}
 
 	function _showPDFContextMenuItem(parentID) {
 		browser.contextMenus.create({
 			id: "zotero-context-menu-pdf-save",
 			title: Zotero.getString('browserAction_savePDF', ZOTERO_CONFIG.CLIENT_NAME),
+			parentId: parentID,
+			contexts: ['all']
+		});
+		browser.contextMenus.create({
+			id: "zotero-context-menu-pdf-attach",
+			title: Zotero.getString('contextMenu_attachPDFToCurrentItem'),
 			parentId: parentID,
 			contexts: ['all']
 		});
@@ -1311,6 +1337,20 @@ Zotero.Connector_Browser = new function() {
 		else {
 			let tab = await getCurrentTab();
 			return Zotero.Messaging.sendMessage("saveAsWebpage", tab.title, tab);
+		}
+	}
+
+	this.attachToCurrentItem = async function(tab, frameId, options={}) {
+		if (tab.id != -1 && Zotero.ProgressWindowPopup?.isEnabledForTab(tab)) {
+			return Zotero.ProgressWindowPopup.attach(tab.id);
+		}
+
+		if (tab.id != -1) {
+			return Zotero.Messaging.sendMessage("attachToCurrentItem", [tab.title, options], tab, frameId);
+		}
+		else {
+			let tab = await getCurrentTab();
+			return Zotero.Messaging.sendMessage("attachToCurrentItem", [tab.title, options], tab);
 		}
 	}
 	
